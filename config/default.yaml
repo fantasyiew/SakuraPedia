@@ -1,0 +1,58 @@
+# Default configuration for Japan Tourist Attractions Encyclopedia
+
+# Query Parser Configuration
+query_parser:
+  language_detection: auto
+  default_language: en
+  supported_languages:
+    - zh
+    - en
+    - ja
+
+# Retriever Configuration
+retriever:
+  vector_db_url: "http://localhost:6333"
+  collection_name: "japan_attractions"
+  # Use DashScope embedding for faster response (requires DASHSCOPE_API_KEY)
+  # Options: "text-embedding-v3" (DashScope, recommended), "BAAI/bge-m3" (local, slower)
+  embedding_model: "text-embedding-v3"
+  embedding_dimension: 1024
+  top_k: 5  # Reduced from 10 for faster retrieval
+  similarity_threshold: 0.7
+  hybrid_weights:
+    semantic: 0.7
+    keyword: 0.3
+
+# Generator Configuration
+generator:
+  llm_model: "gpt-4"
+  max_tokens: 2000
+  temperature: 0.3
+  citation_format: "[{id}]"
+
+# LangGraph Agent Configuration
+agent:
+  max_retrieval_iterations: 3
+  max_regeneration_attempts: 2
+  session_timeout_minutes: 30
+
+# Evaluation Configuration
+evaluation:
+  enabled: true
+  schedule: "0 2 * * *"  # Daily at 2 AM
+  metrics:
+    - faithfulness
+    - answer_relevancy
+    - context_precision
+    - context_recall
+  target_scores:
+    faithfulness: 0.95
+    answer_relevancy: 0.85
+    context_precision: 0.80
+    context_recall: 0.75
+
+# Logging Configuration
+logging:
+  level: INFO
+  format: text
+  correlation_id_enabled: true

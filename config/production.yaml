@@ -1,0 +1,42 @@
+# Production configuration template
+# Environment variables should be set for sensitive values
+
+# Query Parser Configuration
+query_parser:
+  language_detection: ${LANGUAGE_DETECTION:auto}
+  default_language: ${DEFAULT_LANGUAGE:en}
+
+# Retriever Configuration
+retriever:
+  vector_db_url: ${QDRANT_URL:http://localhost:6333}
+  collection_name: ${COLLECTION_NAME:japan_attractions}
+  embedding_model: ${EMBEDDING_MODEL:BAAI/bge-m3}
+  embedding_dimension: ${EMBEDDING_DIMENSION:1024}
+  top_k: ${TOP_K:10}
+  similarity_threshold: ${SIMILARITY_THRESHOLD:0.7}
+  hybrid_weights:
+    semantic: ${SEMANTIC_WEIGHT:0.7}
+    keyword: ${KEYWORD_WEIGHT:0.3}
+
+# Generator Configuration
+generator:
+  llm_model: ${LLM_MODEL:gpt-4}
+  max_tokens: ${MAX_TOKENS:2000}
+  temperature: ${TEMPERATURE:0.3}
+
+# LangGraph Agent Configuration
+agent:
+  max_retrieval_iterations: ${MAX_RETRIEVAL_ITERATIONS:3}
+  max_regeneration_attempts: ${MAX_REGENERATION_ATTEMPTS:2}
+  session_timeout_minutes: ${SESSION_TIMEOUT:30}
+
+# Evaluation Configuration
+evaluation:
+  enabled: ${EVALUATION_ENABLED:true}
+  schedule: ${EVALUATION_SCHEDULE:0 2 * * *}
+
+# Logging Configuration
+logging:
+  level: ${LOG_LEVEL:INFO}
+  format: json
+  correlation_id_enabled: true
