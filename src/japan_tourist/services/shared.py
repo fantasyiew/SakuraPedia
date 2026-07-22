@@ -6,10 +6,11 @@ across different API routers.
 """
 
 import logging
-from typing import Optional
 
 from src.japan_tourist.config import get_config
 from src.japan_tourist.processors.document_processor import DocumentProcessor
+from src.japan_tourist.services.elasticsearch_service import ElasticsearchService
+from src.japan_tourist.services.metadata_filter import MetadataFilterService
 from src.japan_tourist.services.ragas_evaluation import RagasEvaluator
 from src.japan_tourist.services.rerank import RerankService
 from src.japan_tourist.services.vector_store import VectorStoreService
@@ -17,10 +18,12 @@ from src.japan_tourist.services.vector_store import VectorStoreService
 logger = logging.getLogger(__name__)
 
 # Shared service instances
-_vector_store: Optional[VectorStoreService] = None
-_processor: Optional[DocumentProcessor] = None
-_reranker: Optional[RerankService] = None
-_ragas_evaluator: Optional[RagasEvaluator] = None
+_vector_store: VectorStoreService | None = None
+_processor: DocumentProcessor | None = None
+_reranker: RerankService | None = None
+_ragas_evaluator: RagasEvaluator | None = None
+_es_service: ElasticsearchService | None = None
+_mf_service: MetadataFilterService | None = None
 
 
 def get_vector_store() -> VectorStoreService:
@@ -35,7 +38,9 @@ def get_vector_store() -> VectorStoreService:
         config = get_config()
         logger.info("Creating shared VectorStoreService instance...")
         logger.info(f"Using embedding model: {config.retriever.embedding_model}")
-        logger.info("This may take a while if the model needs to be downloaded for the first time...")
+        logger.info(
+            "This may take a while if the model needs to be downloaded for the first time..."
+        )
         try:
             _vector_store = VectorStoreService(
                 persist_directory="./data/chroma",
@@ -101,3 +106,45 @@ def get_ragas_evaluator() -> RagasEvaluator:
         )
         logger.info("RagasEvaluator created (will initialize on first evaluate call)")
     return _ragas_evaluator
+
+
+def get_elasticsearch_service() -> ElasticsearchService:
+    """
+    Get the shared Elasticsearch service instance.
+
+    Creates the instance on first call and reuses it for all subsequent calls.
+    The client initializes lazily on first search or index operation.
+    """
+    global _es_service
+    if _es_service is None:
+        config = get_config()
+        logger.info("Creating shared ElasticsearchService instance...")
+        _es_service = ElasticsearchService(
+            host=config.retriever.es_host,
+            index_name=config.retriever.es_index_name,
+        )
+        # Lazy init — actual ping/index happens on first use
+        logger.info(
+            f"ElasticsearchService created (host={config.retriever.es_host}, "
+            f"index={config.retriever.es_index_name})"
+        )
+    return _es_service
+
+
+def get_metadata_filter_service() -> MetadataFilterService:
+    """
+    Get the shared metadata filter service instance (LLM-powered).
+
+    Creates the instance on first call and reuses it for all subsequent calls.
+    The LLM client initializes lazily on first extract call.
+    """
+    global _mf_service
+    if _mf_service is None:
+        config = get_config()
+        logger.info("Creating shared MetadataFilterService instance...")
+        _mf_service = MetadataFilterService(
+            model=config.evaluation.ragas_llm,
+        )
+        _mf_service.initialize()
+        logger.info("MetadataFilterService created")
+    return _mf_service

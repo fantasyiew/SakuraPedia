@@ -1,9 +1,17 @@
 """Configuration management using pydantic-settings."""
 
+from enum import Enum
 from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class FusionMethod(str, Enum):
+    """Available fusion methods for hybrid search (vector + keyword)."""
+
+    RRF = "rrf"
+    LINEAR_WEIGHTED = "linear_weighted"
 
 
 class QueryParserConfig(BaseSettings):
@@ -29,6 +37,25 @@ class RetrieverConfig(BaseSettings):
     similarity_threshold: float = 0.7
     hybrid_weights_semantic: float = Field(default=0.7, alias="SEMANTIC_WEIGHT")
     hybrid_weights_keyword: float = Field(default=0.3, alias="KEYWORD_WEIGHT")
+    fusion_method: FusionMethod = Field(
+        default=FusionMethod.RRF,
+        alias="FUSION_METHOD",
+        description="Method to fuse vector and keyword results: 'rrf' (default) or 'linear_weighted'",
+    )
+    rrf_k: int = Field(
+        default=60,
+        alias="RRF_K",
+        description="RRF smoothing constant k. Higher values dampen rank differences. Default 60.",
+        ge=0,
+    )
+    hybrid_candidate_multiplier: int = Field(
+        default=2,
+        alias="HYBRID_CANDIDATE_MULTIPLIER",
+        description="Multiplier for hybrid search candidate pool. Each side fetches top_k × this many docs.",
+        ge=1,
+    )
+    es_host: str = Field(default="http://localhost:9200")
+    es_index_name: str = Field(default="japan_attractions")
 
 
 class GeneratorConfig(BaseSettings):
@@ -58,8 +85,8 @@ class RerankerConfig(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="RERANKER_")
 
     model_name: str = "BAAI/bge-reranker-v2-m3"
-    dashscope_model: str = "gte-rerank"
-    candidate_multiplier: int = 3
+    dashscope_model: str = "gte-rerank-v2"
+    candidate_multiplier: int = 2
     max_candidate_length: int = 300
     enabled: bool = True
 

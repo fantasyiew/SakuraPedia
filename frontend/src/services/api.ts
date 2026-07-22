@@ -55,7 +55,7 @@ export const chatApi = {
     topK?: number;
     useRerank?: boolean;
   }): AsyncGenerator<{
-    type: 'sources' | 'token' | 'rerank' | 'done' | 'error';
+    type: 'sources' | 'token' | 'rerank' | 'filters' | 'done' | 'error';
     sources?: SearchResult[];
     content?: string;
     index?: number;
@@ -73,6 +73,7 @@ export const chatApi = {
       answerRelevancy: number | undefined;
     };
     rerank?: RerankResult;
+    applied_filters?: Record<string, string[]>;
   }> {
     const response = await fetch(`${API_BASE_URL}/api/chat/stream`, {
       method: 'POST',
@@ -223,6 +224,19 @@ export const documentApi = {
 /**
  * Evaluation API service
  */
+/** Reranking comparison data from evaluation endpoints */
+export interface RerankComparison {
+  enabled: boolean;
+  rerank_time_ms: number;
+  rerank_model: string;
+  original_metrics: Record<string, number>;
+  original_results: SearchResult[];
+  original_response: string;
+  reranked_metrics: Record<string, number>;
+  reranked_results: SearchResult[];
+  reranked_response: string;
+}
+
 export const evaluationApi = {
   /**
    * Evaluate a single strategy (non-streaming).
@@ -232,6 +246,7 @@ export const evaluationApi = {
     strategy: RetrievalStrategy;
     topK?: number;
     ground_truth?: string;
+    useRerank?: boolean;
   }): Promise<{
     query: string;
     strategy: string;
@@ -239,6 +254,7 @@ export const evaluationApi = {
     total_results: number;
     metrics: Record<string, number>;
     results: SearchResult[];
+    rerank: RerankComparison | null;
   }> {
     const searchParams = new URLSearchParams({
       query: params.query,
@@ -247,6 +263,9 @@ export const evaluationApi = {
     });
     if (params.ground_truth) {
       searchParams.set('ground_truth', params.ground_truth);
+    }
+    if (params.useRerank) {
+      searchParams.set('use_rerank', 'true');
     }
 
     const response = await fetch(`${API_BASE_URL}/api/evaluation/metrics?${searchParams}`, {
@@ -268,6 +287,7 @@ export const evaluationApi = {
     strategies?: RetrievalStrategy[];
     topK?: number;
     ground_truth?: string;
+    useRerank?: boolean;
   }): Promise<{
     query: string;
     strategies: Array<{
@@ -275,6 +295,7 @@ export const evaluationApi = {
       results: SearchResult[];
       retrieval_time_ms: number;
       metrics: Record<string, number>;
+      rerank: RerankComparison | null;
     }>;
     comparison: Record<string, unknown>;
   }> {
@@ -289,6 +310,9 @@ export const evaluationApi = {
     };
     if (params.ground_truth) {
       body['ground_truth'] = params.ground_truth;
+    }
+    if (params.useRerank) {
+      body['use_rerank'] = true;
     }
 
     const response = await fetch(`${API_BASE_URL}/api/evaluation/compare`, {
@@ -308,17 +332,16 @@ export const evaluationApi = {
 
   /**
    * Compare retrieval strategies with SSE streaming progress.
-   *
-   * Yields per-strategy progress and results as typed events.
    */
   async *compareStream(params: {
     query: string;
     strategies?: RetrievalStrategy[];
     topK?: number;
     ground_truth?: string;
+    useRerank?: boolean;
   }): AsyncGenerator<
     | { type: 'strategy_start'; index: number; total: number; strategy: string; name: string }
-    | { type: 'strategy_result'; strategy: string; name: string; results: SearchResult[]; retrieval_time_ms: number; metrics: Record<string, number> }
+    | { type: 'strategy_result'; strategy: string; name: string; results: SearchResult[]; retrieval_time_ms: number; metrics: Record<string, number>; rerank: RerankComparison | null }
     | { type: 'strategy_error'; strategy: string; name: string; message: string }
     | { type: 'complete'; comparison: Record<string, unknown>; strategies: Array<{ strategy: string; results: SearchResult[]; retrieval_time_ms: number; metrics: Record<string, number> }> }
   > {
@@ -329,6 +352,9 @@ export const evaluationApi = {
     };
     if (params.ground_truth) {
       body['ground_truth'] = params.ground_truth;
+    }
+    if (params.useRerank) {
+      body['use_rerank'] = true;
     }
 
     const response = await fetch(`${API_BASE_URL}/api/evaluation/compare`, {

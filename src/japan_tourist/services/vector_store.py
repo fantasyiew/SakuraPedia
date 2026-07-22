@@ -13,22 +13,22 @@ import logging
 import os
 import time
 import uuid
-from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Any, Optional
+from typing import Any
 
-from langchain_core.documents import Document
-from langchain_community.embeddings import HuggingFaceEmbeddings
 # from langchain_community.vectorstores import Chroma
 from langchain_chroma import Chroma
+from langchain_community.embeddings import HuggingFaceEmbeddings
+from langchain_core.documents import Document
 
 try:
     from langchain_community.embeddings import DashScopeEmbeddings
+
     DASHSCOPE_AVAILABLE = True
 except ImportError:
     DASHSCOPE_AVAILABLE = False
 
-from src.japan_tourist.config import get_config
+from src.japan_tourist.config import FusionMethod, get_config
 from src.japan_tourist.models.document import SearchResult
 
 logger = logging.getLogger(__name__)
@@ -52,7 +52,7 @@ class EmbeddingModelType(str, Enum):
     BGE_BASE_ZH = "BAAI/bge-base-zh-v1.5"
     BGE_LARGE_ZH = "BAAI/bge-large-zh-v1.5"
     MULTILINGUAL_E5 = "intfloat/multilingual-e5-large"
-    
+
     # Qwen/DashScope models
     QWEN_EMBED_V1 = "text-embedding-v1"
     QWEN_EMBED_V2 = "text-embedding-v2"
@@ -72,7 +72,7 @@ class VectorStoreService:
         collection_name: str = "japan_attractions",
         embedding_model: str = "text-embedding-v3",
         device: str = "cpu",
-        dashscope_api_key: Optional[str] = None,
+        dashscope_api_key: str | None = None,
     ):
         """
         Initialize vector store service.
@@ -93,9 +93,10 @@ class VectorStoreService:
         # Defer embedding initialization to avoid blocking on startup
         self._embeddings: Any = None
 
-        self.vectorstore: Optional[Chroma] = None
+        self.vectorstore: Chroma | None = None
         self._initialized = False
-        
+        self._last_applied_filters: dict | None = None
+
         # Log initialization
         logger.info(f"VectorStoreService created with embedding_model={embedding_model}")
 
@@ -152,7 +153,7 @@ class VectorStoreService:
         # Check if it's a Qwen model
         if self._is_qwen_model(model_name):
             return self._initialize_qwen_embeddings(model_name)
-        
+
         # Otherwise, use HuggingFace embeddings
         return self._initialize_hf_embeddings(model_name, device)
 
@@ -262,8 +263,8 @@ class VectorStoreService:
     def switch_embedding_model(
         self,
         model_name: str,
-        device: Optional[str] = None,
-        dashscope_api_key: Optional[str] = None,
+        device: str | None = None,
+        dashscope_api_key: str | None = None,
     ) -> None:
         """
         Switch to a different embedding model.
@@ -279,15 +280,15 @@ class VectorStoreService:
         """
         if dashscope_api_key:
             self.dashscope_api_key = dashscope_api_key
-        
+
         target_device = device or self.device
         logger.info(f"Switching embedding model from {self.embedding_model_name} to {model_name}")
-        
+
         self.embeddings = self._initialize_embeddings(model_name, target_device)
         self.embedding_model_name = model_name
         if not self._is_qwen_model(model_name):
             self.device = target_device
-        
+
         # Reset initialization to force reload of vectorstore with new embeddings
         self._initialized = False
         self.vectorstore = None
@@ -352,6 +353,17 @@ class VectorStoreService:
 
         # Note: langchain-chroma auto-persists, no need to call persist()
 
+        # Also index to Elasticsearch (non-blocking; failure is logged, not raised)
+        try:
+            from src.japan_tourist.services.shared import get_elasticsearch_service
+
+            es = get_elasticsearch_service()
+            es_count = await es.index_documents(documents)
+            if es_count > 0:
+                logger.info(f"Indexed {es_count} documents to Elasticsearch")
+        except Exception as e:
+            logger.warning(f"Failed to index documents to Elasticsearch: {e}")
+
         return len(lc_documents)
 
     async def search(
@@ -359,7 +371,7 @@ class VectorStoreService:
         query: str,
         strategy: RetrievalStrategy = RetrievalStrategy.HYBRID,
         top_k: int = 5,
-        filters: Optional[dict[str, Any]] = None,
+        filters: dict[str, Any] | None = None,
     ) -> list[SearchResult]:
         """
         Search for relevant documents.
@@ -391,15 +403,28 @@ class VectorStoreService:
         elif strategy == RetrievalStrategy.SEMANTIC_CHUNK:
             results = await self._search_semantic_chunk(query, top_k)
         elif strategy == RetrievalStrategy.METADATA_FILTERED:
-            results = await self._search_metadata_filtered(query, top_k, filters)
+            applied_filters = filters
+            if not applied_filters:
+                try:
+                    from src.japan_tourist.services.shared import get_metadata_filter_service
+
+                    mf = get_metadata_filter_service()
+                    extracted = await mf.extract(query)
+                    if not extracted.is_empty():
+                        # Pass raw dict — _build_chroma_filter handles conversion
+                        applied_filters = extracted.model_dump(exclude_none=True)
+                        self._last_applied_filters = applied_filters
+                        logger.info(
+                            f"Auto-extracted metadata filters: {self._last_applied_filters}"
+                        )
+                except Exception as e:
+                    logger.warning(f"Auto-extract metadata filter failed: {e}")
+            results = await self._search_metadata_filtered(query, top_k, applied_filters)
         else:
             results = await self._search_vector_only(query, top_k)
 
         retrieval_time = (time.time() - start_time) * 1000
-        logger.info(
-            f"Search completed in {retrieval_time:.2f}ms, "
-            f"returned {len(results)} results"
-        )
+        logger.info(f"Search completed in {retrieval_time:.2f}ms, returned {len(results)} results")
 
         return results
 
@@ -432,30 +457,122 @@ class VectorStoreService:
         top_k: int,
     ) -> list[SearchResult]:
         """
-        Keyword-based search using MMR for diversity.
+        Keyword-based search using Elasticsearch BM25.
 
-        Note: Chroma doesn't have native BM25, so we use
-        similarity search with keyword boosting.
+        Falls back to Chroma MMR (diversity mode) if ES is unavailable.
         """
-        # Use MMR for diverse results
+        try:
+            from src.japan_tourist.services.shared import get_elasticsearch_service
+
+            es = get_elasticsearch_service()
+            return await es.search_keyword(query, top_k)
+        except Exception as e:
+            logger.warning(f"ES keyword search failed, falling back to MMR: {e}")
+            return await self._search_keyword_only_fallback(query, top_k)
+
+    async def _search_keyword_only_fallback(
+        self,
+        query: str,
+        top_k: int,
+    ) -> list[SearchResult]:
+        """Fallback: Chroma MMR for diverse keyword-like results when ES is down."""
         docs = self.vectorstore.max_marginal_relevance_search(
             query,
             k=top_k,
             fetch_k=top_k * 4,
         )
-
         results = []
         for doc in docs:
             results.append(
                 SearchResult(
                     id=doc.metadata.get("spot_id", str(uuid.uuid4())),
                     content=doc.page_content,
-                    score=0.8,  # Placeholder score for keyword search
+                    score=0.8,
                     metadata=doc.metadata,
                 )
             )
-
         return results
+
+    @staticmethod
+    def _fuse_rrf(
+        vector_results: list[SearchResult],
+        keyword_results: list[SearchResult],
+        k: int = 60,
+    ) -> list[tuple[str, float]]:
+        """
+        Reciprocal Rank Fusion of two ranked result lists.
+
+        Formula: RRF_score(d) = sum_over_lists 1/(k + rank_i(d))
+
+        Handles ties (same score = same rank) and documents appearing in
+        only one of the two lists.
+        """
+        if not vector_results and not keyword_results:
+            return []
+        if not vector_results:
+            return [
+                (r.id, round(1.0 / (k + rank), 6))
+                for rank, r in enumerate(keyword_results, start=1)
+            ]
+        if not keyword_results:
+            return [
+                (r.id, round(1.0 / (k + rank), 6))
+                for rank, r in enumerate(vector_results, start=1)
+            ]
+
+        def _build_rank_map(results: list[SearchResult]) -> dict[str, int]:
+            """Map spot_id -> rank (1-indexed), tied scores share same rank."""
+            if not results:
+                return {}
+            rank_map: dict[str, int] = {}
+            current_rank = 1
+            prev_score = None
+            same_rank_count = 0
+            for r in results:
+                if prev_score is not None and r.score != prev_score:
+                    current_rank += same_rank_count
+                    same_rank_count = 0
+                rank_map[r.id] = current_rank
+                same_rank_count += 1
+                prev_score = r.score
+            return rank_map
+
+        vector_ranks = _build_rank_map(vector_results)
+        keyword_ranks = _build_rank_map(keyword_results)
+        all_ids = set(vector_ranks.keys()) | set(keyword_ranks.keys())
+
+        fusion_scores: dict[str, float] = {}
+        for doc_id in all_ids:
+            score = 0.0
+            if doc_id in vector_ranks:
+                score += 1.0 / (k + vector_ranks[doc_id])
+            if doc_id in keyword_ranks:
+                score += 1.0 / (k + keyword_ranks[doc_id])
+            fusion_scores[doc_id] = round(score, 6)
+
+        return sorted(fusion_scores.items(), key=lambda x: x[1], reverse=True)
+
+    @staticmethod
+    def _fuse_linear_weighted(
+        vector_results: list[SearchResult],
+        keyword_results: list[tuple[SearchResult, float]],
+        weight_semantic: float,
+        weight_keyword: float,
+    ) -> list[tuple[str, float]]:
+        """
+        Linear weighted score fusion.
+
+        score_map[id] = w_semantic * vector_score + w_keyword * bm25_score
+        """
+        score_map: dict[str, float] = {}
+
+        for r in vector_results:
+            score_map[r.id] = score_map.get(r.id, 0) + weight_semantic * r.score
+
+        for r, bm25_score in keyword_results:
+            score_map[r.id] = score_map.get(r.id, 0) + weight_keyword * bm25_score
+
+        return sorted(score_map.items(), key=lambda x: x[1], reverse=True)
 
     async def _search_hybrid(
         self,
@@ -463,54 +580,85 @@ class VectorStoreService:
         top_k: int,
     ) -> list[SearchResult]:
         """
-        Hybrid search combining vector and keyword approaches.
+        Hybrid search combining Chroma vector similarity and Elasticsearch BM25.
 
-        Uses MMR for diversity and similarity for relevance.
+        Fusion method is controlled by config.retriever.fusion_method:
+          - RRF (default): Reciprocal Rank Fusion
+          - LINEAR_WEIGHTED: Weighted sum of normalized scores
+
+        Falls back to vector-only if ES is down.
         """
-        # Get more candidates with similarity search
-        docs_with_scores = self.vectorstore.similarity_search_with_score(
-            query, k=top_k * 2
-        )
+        cfg = get_config()
+        candidate_k = top_k * cfg.retriever.hybrid_candidate_multiplier
 
-        # Also get MMR results for diversity
-        mmr_docs = self.vectorstore.max_marginal_relevance_search(
-            query,
-            k=top_k,
-            fetch_k=top_k * 4,
-        )
+        # Run Chroma vector search (always available)
+        vector_task = self._search_vector_only(query, candidate_k)
 
-        # Combine and deduplicate
-        seen_ids = set()
-        combined: list[tuple[Document, float]] = []
+        # Run ES BM25 keyword search (may fail)
+        keyword_results: list[tuple[SearchResult, float]] = []
+        es_ok = True
+        try:
+            from src.japan_tourist.services.shared import get_elasticsearch_service
 
-        # Add similarity results
-        for doc, score in docs_with_scores:
-            doc_id = doc.metadata.get("spot_id", "")
-            if doc_id not in seen_ids:
-                seen_ids.add(doc_id)
-                similarity = 1 / (1 + score)
-                combined.append((doc, similarity))
+            es = get_elasticsearch_service()
+            keyword_results = await es.search_keyword_scored(query, candidate_k)
+        except Exception as e:
+            logger.warning(f"ES hybrid search failed, falling back to vector-only: {e}")
+            es_ok = False
 
-        # Add MMR results
-        for doc in mmr_docs:
-            doc_id = doc.metadata.get("spot_id", "")
-            if doc_id not in seen_ids:
-                seen_ids.add(doc_id)
-                combined.append((doc, 0.75))  # Slightly lower score for MMR results
+        vector_results = await vector_task
 
-        # Sort by score and take top_k
-        combined.sort(key=lambda x: x[1], reverse=True)
-        top_results = combined[:top_k]
+        if not es_ok or not keyword_results:
+            return await self._search_hybrid_fallback(query, top_k, vector_results)
+
+        # Select and execute fusion method
+        fusion_method = cfg.retriever.fusion_method
+
+        if fusion_method == FusionMethod.RRF:
+            keyword_only = [r for r, _ in keyword_results]
+            fused = self._fuse_rrf(vector_results, keyword_only, k=cfg.retriever.rrf_k)
+        else:  # FusionMethod.LINEAR_WEIGHTED
+            fused = self._fuse_linear_weighted(
+                vector_results,
+                keyword_results,
+                cfg.retriever.hybrid_weights_semantic,
+                cfg.retriever.hybrid_weights_keyword,
+            )
+
+        # Build result lookup for content and metadata
+        result_map: dict[str, SearchResult] = {}
+        for r in vector_results:
+            result_map[r.id] = r
+        for r, _ in keyword_results:
+            if r.id not in result_map:
+                result_map[r.id] = r
 
         return [
             SearchResult(
-                id=doc.metadata.get("spot_id", str(uuid.uuid4())),
-                content=doc.page_content,
-                score=score,
-                metadata=doc.metadata,
+                id=sid,
+                content=result_map[sid].content,
+                score=round(score, 4),
+                metadata=result_map[sid].metadata,
             )
-            for doc, score in top_results
+            for sid, score in fused[:top_k]
         ]
+
+    async def _search_hybrid_fallback(
+        self,
+        query: str,
+        top_k: int,
+        vector_results: list[SearchResult],
+    ) -> list[SearchResult]:
+        """
+        Fallback hybrid: return top-k vector results when ES is unavailable.
+
+        With RRF or linear fusion of a single list, the ranking is monotonic —
+        the original vector result order is preserved. Simply returning the top-k
+        vector results is the correct fallback for both fusion methods.
+        """
+        if not vector_results:
+            return []
+        return sorted(vector_results, key=lambda r: r.score, reverse=True)[:top_k]
 
     async def _search_semantic_chunk(
         self,
@@ -569,7 +717,7 @@ class VectorStoreService:
         self,
         query: str,
         top_k: int,
-        filters: Optional[dict[str, Any]] = None,
+        filters: dict[str, Any] | None = None,
     ) -> list[SearchResult]:
         """
         Search with metadata pre-filtering.
@@ -580,8 +728,12 @@ class VectorStoreService:
             filters: Metadata filters (e.g., {"seasons": "春季"})
         """
         if filters:
-            # Build Chroma filter
-            chroma_filter = self._build_chroma_filter(filters)
+            # Pass through if already in Chroma format ($and/$or at top-level),
+            # otherwise build from raw key-value format
+            if "$and" in filters or "$or" in filters:
+                chroma_filter = filters
+            else:
+                chroma_filter = self._build_chroma_filter(filters)
             docs = self.vectorstore.similarity_search_with_score(
                 query,
                 k=top_k,
@@ -611,25 +763,40 @@ class VectorStoreService:
         """
         Build Chroma-compatible filter from simple filter dict.
 
-        Supports:
-        - Exact match: {"seasons": "春季"}
-        - List contains: {"keywords": "樱花"}
+        Conditions are split into two groups:
+        - Location group (name, address): uses $contains for partial match
+        - Attribute group (keywords, seasons, nearby): existing behavior
+
+        Groups are $or-ed internally, then $or-ed between groups.
         """
-        conditions = []
+        LOCATION_KEYS = {"name", "address"}
+
+        location_conds: list[dict] = []
+        attr_conds: list[dict] = []
 
         for key, value in filters.items():
             if isinstance(value, list):
-                # Any of the values
-                conditions.append({key: {"$in": value}})
+                if len(value) == 1:
+                    cond = {key: {"$contains": value[0]}}
+                else:
+                    cond = {"$or": [{key: {"$contains": v}} for v in value]}  # type: ignore[dict-item]
+                (attr_conds if key == "keywords" else location_conds).append(cond)
+            elif key in LOCATION_KEYS:
+                location_conds.append({key: {"$contains": value}})
             else:
-                # Exact match
-                conditions.append({key: value})
+                attr_conds.append({key: value})
 
-        if len(conditions) == 1:
-            return conditions[0]
-        elif len(conditions) > 1:
-            return {"$and": conditions}
-        return {}
+        groups: list[dict] = []
+        if location_conds:
+            groups.append({"$or": location_conds} if len(location_conds) > 1 else location_conds[0])
+        if attr_conds:
+            groups.append({"$or": attr_conds} if len(attr_conds) > 1 else attr_conds[0])
+
+        if not groups:
+            return {}
+        if len(groups) == 1:
+            return groups[0]
+        return {"$or": groups}
 
     def get_document_count(self) -> int:
         """Get total number of documents in the store."""

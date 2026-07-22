@@ -80,7 +80,9 @@ class SearchQuery(BaseModel):
         default_factory=dict, description="Keyword filters for metadata"
     )
     hybrid_weights: tuple[float, float] = Field(
-        default=(0.7, 0.3), description="Weights for (semantic, keyword) search"
+        default=(0.7, 0.3),
+        description="Weights for (semantic, keyword) search. "
+        "Only used when fusion_method is 'linear_weighted'.",
     )
     top_k: int = Field(default=10, ge=1, le=20, description="Number of results to retrieve")
     similarity_threshold: float = Field(

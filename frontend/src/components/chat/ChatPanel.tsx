@@ -38,6 +38,19 @@ const ChatMessageItem = memo(function ChatMessageItem({
           </div>
         )}
 
+        {message.appliedFilters && !message.isStreaming && (
+          <div className="mt-2 pt-2 border-t border-secondary-200 dark:border-secondary-600">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs text-secondary-500 mr-1">🔍 已自动过滤：</span>
+              {Object.entries(message.appliedFilters).map(([key, values]) => (
+                <span key={key} className="text-xs px-1.5 py-0.5 bg-primary-100 dark:bg-primary-900/30 text-primary-600 dark:text-primary-400 rounded">
+                  {key} → {Array.isArray(values) ? values.join('、') : values}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
         {message.sources && message.sources.length > 0 && !message.isStreaming && (
           <div className="mt-3 pt-3 border-t border-secondary-200 dark:border-secondary-600">
             <p className="text-xs text-secondary-500 mb-2">📚 参考来源：</p>
@@ -208,6 +221,7 @@ export function ChatPanel({ strategy = 'hybrid', onMessageSent }: ChatPanelProps
       });
 
       let sources: SearchResult[] = [];
+      let appliedFilters: Record<string, string[]> | null = null;
       let rerankResult: RerankResult | null = null;
       let evaluation: RAGEvaluation = {
         retrievalTime: 0,
@@ -227,6 +241,11 @@ export function ChatPanel({ strategy = 'hybrid', onMessageSent }: ChatPanelProps
 
         if (chunk.type === 'sources') {
           sources = chunk.sources || [];
+          continue;
+        }
+
+        if (chunk.type === 'filters') {
+          appliedFilters = chunk.applied_filters || null;
           continue;
         }
 
@@ -269,6 +288,7 @@ export function ChatPanel({ strategy = 'hybrid', onMessageSent }: ChatPanelProps
                     sources,
                     evaluation,
                     rerankResult: rerankResult || undefined,
+                    appliedFilters: appliedFilters || undefined,
                   } as StreamingMessage
                 : msg
             )
@@ -478,10 +498,10 @@ export function ChatPanel({ strategy = 'hybrid', onMessageSent }: ChatPanelProps
             <div className="flex flex-col items-center justify-center h-full text-center">
               <div className="text-6xl mb-4">🌸</div>
               <h3 className="text-lg font-medium text-secondary-700 dark:text-secondary-300 mb-2">
-                欢迎使用东京景点问答系统
+                欢迎使用SakuraPeida樱花百科
               </h3>
               <p className="text-secondary-500 max-w-md">
-                您可以询问关于东京景点的任何问题，例如：
+                您可以询问关于日本景点的任何问题，例如：
               </p>
               <div className="mt-4 space-y-2">
                 {['东京有哪些赏樱地点？', '浅草寺的历史背景是什么？', '秋季去东京有什么推荐？'].map(

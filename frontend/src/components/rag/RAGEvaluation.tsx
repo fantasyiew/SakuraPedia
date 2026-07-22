@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import type { RetrievalStrategy, StrategyConfig, SearchResult, RAGEvaluation } from '../../types';
 import { evaluationApi } from '../../services/api';
+import type { RerankComparison } from '../../services/api';
 
 const DEFAULT_STRATEGIES: StrategyConfig[] = [
   { id: 'vector_only', name: '纯向量检索', description: '仅使用向量相似度进行检索，适合语义匹配场景' },
@@ -17,6 +18,7 @@ interface StrategyResultData {
   retrievalTimeMs: number;
   metrics: Record<string, number>;
   error?: string;
+  rerank?: RerankComparison | null;
 }
 
 function evalFromResult(r: StrategyResultData): RAGEvaluation {
@@ -44,6 +46,7 @@ export function RAGEvaluationPanel({ onStrategyChange }: RAGEvaluationPanelProps
   const [evaluationMode, setEvaluationMode] = useState<EvalMode>('single');
   const [searchQuery, setSearchQuery] = useState('');
   const [groundTruth, setGroundTruth] = useState('');
+  const [useRerank, setUseRerank] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [strategies, setStrategies] = useState<StrategyConfig[]>(DEFAULT_STRATEGIES);
@@ -101,6 +104,7 @@ export function RAGEvaluationPanel({ onStrategyChange }: RAGEvaluationPanelProps
           query: searchQuery,
           strategy: selectedStrategy,
           topK: 5,
+          useRerank,
           ...(groundTruth.trim() ? { ground_truth: groundTruth.trim() } : {}),
         });
         if (abort.signal.aborted) return;
@@ -110,6 +114,7 @@ export function RAGEvaluationPanel({ onStrategyChange }: RAGEvaluationPanelProps
           results: resp.results,
           retrievalTimeMs: resp.retrieval_time_ms,
           metrics: resp.metrics,
+          rerank: resp.rerank,
         };
         resultsRef.current.set(resp.strategy, data);
         setStrategyResults(new Map(resultsRef.current));
@@ -119,6 +124,7 @@ export function RAGEvaluationPanel({ onStrategyChange }: RAGEvaluationPanelProps
           query: searchQuery,
           strategies: strategiesToRun,
           topK: 5,
+          useRerank,
           ...(groundTruth.trim() ? { ground_truth: groundTruth.trim() } : {}),
         })) {
           if (abort.signal.aborted) break;
@@ -134,6 +140,7 @@ export function RAGEvaluationPanel({ onStrategyChange }: RAGEvaluationPanelProps
               results: event.results,
               retrievalTimeMs: event.retrieval_time_ms,
               metrics: event.metrics,
+              rerank: event.rerank,
             };
             resultsRef.current.set(event.strategy, data);
             setStrategyResults(new Map(resultsRef.current));
@@ -164,7 +171,7 @@ export function RAGEvaluationPanel({ onStrategyChange }: RAGEvaluationPanelProps
         setCurrentStrategyName('');
       }
     }
-  }, [searchQuery, selectedStrategy, evaluationMode, groundTruth, strategies]);
+  }, [searchQuery, selectedStrategy, evaluationMode, groundTruth, useRerank, strategies]);
 
   const activeResult = strategyResults.get(selectedStrategy);
   const activeEvaluation = activeResult ? evalFromResult(activeResult) : null;
@@ -259,6 +266,22 @@ export function RAGEvaluationPanel({ onStrategyChange }: RAGEvaluationPanelProps
           </div>
         </div>
 
+        {/* Rerank Toggle */}
+        <div className="px-4 py-2 border-b border-secondary-200 dark:border-secondary-700">
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={useRerank}
+              onChange={(e) => setUseRerank(e.target.checked)}
+              disabled={isSearching}
+              className="rounded border-secondary-300 text-primary-600 focus:ring-primary-500"
+            />
+            <span className="text-sm text-secondary-700 dark:text-secondary-300">
+              比较重排序效果 (Before/After Rerank)
+            </span>
+          </label>
+        </div>
+
         {/* Ground Truth Input */}
         <div className="p-4 border-b border-secondary-200 dark:border-secondary-700">
           <h3 className="text-sm font-medium text-secondary-700 dark:text-secondary-300 mb-2">参考答案（可选，用于完整 RAGAS 评估）</h3>
@@ -327,22 +350,62 @@ export function RAGEvaluationPanel({ onStrategyChange }: RAGEvaluationPanelProps
         )}
 
         {/* Active Strategy Metrics */}
-        {activeEvaluation && (
+        {activeResult && (
           <div className="p-4 border-b border-secondary-200 dark:border-secondary-700">
             <h3 className="text-sm font-medium text-secondary-700 dark:text-secondary-300 mb-3">
               指标 ({strategyNameMap[selectedStrategy] || selectedStrategy})
             </h3>
-            <div className="grid grid-cols-2 gap-3">
-              <MetricCard label="检索耗时" value={`${activeEvaluation.retrievalTime}ms`} />
-              <MetricCard label="结果数量" value={activeEvaluation.totalResults.toString()} />
-              <MetricCard label="检索相关性" value={`${(activeEvaluation.relevanceScore * 100).toFixed(1)}%`} color="green" />
-              <MetricCard label="多样性" value={`${(activeEvaluation.diversityScore * 100).toFixed(1)}%`} color="blue" />
-              <MetricCard label="精确率" value={`${(activeEvaluation.precision * 100).toFixed(1)}%`} color="yellow" />
-              <MetricCard label="召回率" value={`${(activeEvaluation.recall * 100).toFixed(1)}%`} color="orange" />
-              <MetricCard label="F1分数" value={`${(activeEvaluation.f1Score * 100).toFixed(1)}%`} color="red" />
-              <MetricCard label="忠实度" value={`${((activeEvaluation.faithfulness ?? 0) * 100).toFixed(1)}%`} color="teal" dimmed={activeEvaluation.faithfulness === undefined || activeEvaluation.faithfulness === 0} />
-              <MetricCard label="答案相关性" value={`${((activeEvaluation.answerRelevancy ?? 0) * 100).toFixed(1)}%`} color="indigo" dimmed={activeEvaluation.answerRelevancy === undefined || activeEvaluation.answerRelevancy === 0} />
-            </div>
+            {activeResult.rerank ? (
+              <div className="flex flex-col gap-4">
+                <RerankCompareMetrics result={activeResult} />
+                <details className="group">
+                  <summary className="text-xs text-secondary-500 cursor-pointer hover:text-secondary-700 dark:hover:text-secondary-300">
+                    查看 LLM 响应对比
+                  </summary>
+                  <div className="mt-2 grid grid-cols-2 gap-3">
+                    <div>
+                      <p className="text-xs font-medium text-secondary-500 mb-1">原始回答</p>
+                      <p className="text-sm text-secondary-700 dark:text-secondary-300 bg-secondary-50 dark:bg-secondary-800 p-2 rounded whitespace-pre-wrap">{activeResult.rerank.original_response}</p>
+                    </div>
+                    <div>
+                      <p className="text-xs font-medium text-secondary-500 mb-1">重排序后回答</p>
+                      <p className="text-sm text-secondary-700 dark:text-secondary-300 bg-secondary-50 dark:bg-secondary-800 p-2 rounded whitespace-pre-wrap">{activeResult.rerank.reranked_response}</p>
+                    </div>
+                  </div>
+                </details>
+                <details className="group">
+                  <summary className="text-xs text-secondary-500 cursor-pointer hover:text-secondary-700 dark:hover:text-secondary-300">
+                    查看检索结果对比
+                  </summary>
+                  <div className="mt-2 grid grid-cols-2 gap-3">
+                    <div>
+                      <p className="text-xs font-medium text-secondary-500 mb-2">原始排序</p>
+                      {activeResult.rerank.original_results.map((r, i) => (
+                        <ResultDetail key={r.id} result={r} index={i} />
+                      ))}
+                    </div>
+                    <div>
+                      <p className="text-xs font-medium text-secondary-500 mb-2">重排序后</p>
+                      {activeResult.rerank.reranked_results.map((r, i) => (
+                        <ResultDetail key={r.id} result={r} index={i} />
+                      ))}
+                    </div>
+                  </div>
+                </details>
+              </div>
+            ) : activeEvaluation ? (
+              <div className="grid grid-cols-2 gap-3">
+                <MetricCard label="检索耗时" value={`${activeEvaluation.retrievalTime}ms`} />
+                <MetricCard label="结果数量" value={activeEvaluation.totalResults.toString()} />
+                <MetricCard label="检索相关性" value={`${(activeEvaluation.relevanceScore * 100).toFixed(1)}%`} color="green" />
+                <MetricCard label="多样性" value={`${(activeEvaluation.diversityScore * 100).toFixed(1)}%`} color="blue" />
+                <MetricCard label="精确率" value={`${(activeEvaluation.precision * 100).toFixed(1)}%`} color="yellow" />
+                <MetricCard label="召回率" value={`${(activeEvaluation.recall * 100).toFixed(1)}%`} color="orange" />
+                <MetricCard label="F1分数" value={`${(activeEvaluation.f1Score * 100).toFixed(1)}%`} color="red" />
+                <MetricCard label="忠实度" value={`${((activeEvaluation.faithfulness ?? 0) * 100).toFixed(1)}%`} color="teal" dimmed={activeEvaluation.faithfulness === undefined || activeEvaluation.faithfulness === 0} />
+                <MetricCard label="答案相关性" value={`${((activeEvaluation.answerRelevancy ?? 0) * 100).toFixed(1)}%`} color="indigo" dimmed={activeEvaluation.answerRelevancy === undefined || activeEvaluation.answerRelevancy === 0} />
+              </div>
+            ) : null}
           </div>
         )}
 
@@ -370,6 +433,29 @@ export function RAGEvaluationPanel({ onStrategyChange }: RAGEvaluationPanelProps
                   <div className="mt-3 pl-2">
                     {data.error ? (
                       <p className="text-sm text-red-500">{data.error}</p>
+                    ) : data.rerank ? (
+                      <>
+                        <RerankCompareMetrics result={data} />
+                        <details className="group mt-3">
+                          <summary className="text-xs text-secondary-500 cursor-pointer hover:text-secondary-700 dark:hover:text-secondary-300 mb-2">
+                            查看检索结果对比
+                          </summary>
+                          <div className="grid grid-cols-2 gap-3">
+                            <div>
+                              <p className="text-xs font-medium text-secondary-500 mb-2">原始排序</p>
+                              {data.rerank.original_results.map((r, i) => (
+                                <ResultDetail key={r.id} result={r} index={i} />
+                              ))}
+                            </div>
+                            <div>
+                              <p className="text-xs font-medium text-secondary-500 mb-2">重排序后</p>
+                              {data.rerank.reranked_results.map((r, i) => (
+                                <ResultDetail key={r.id} result={r} index={i} />
+                              ))}
+                            </div>
+                          </div>
+                        </details>
+                      </>
                     ) : (
                       <>
                         <div className="grid grid-cols-3 gap-2 mb-4">
@@ -385,15 +471,7 @@ export function RAGEvaluationPanel({ onStrategyChange }: RAGEvaluationPanelProps
                         </div>
                         <div className="space-y-2">
                           {data.results.map((r, i) => (
-                            <div key={r.id} className="p-2 bg-secondary-50 dark:bg-secondary-800/50 rounded text-sm">
-                              <div className="flex items-center justify-between">
-                                <span className="font-medium text-secondary-800 dark:text-secondary-200">
-                                  {i + 1}. {r.metadata.name}
-                                </span>
-                                <span className="text-xs text-secondary-500">{(r.score * 100).toFixed(0)}%</span>
-                              </div>
-                              <p className="text-xs text-secondary-500 mt-1 line-clamp-1">{r.content}</p>
-                            </div>
+                            <ResultDetail key={r.id} result={r} index={i} />
                           ))}
                         </div>
                       </>
@@ -405,43 +483,7 @@ export function RAGEvaluationPanel({ onStrategyChange }: RAGEvaluationPanelProps
           </div>
         )}
 
-        {/* Search Results for active strategy */}
-        {activeResult && activeResult.results.length > 0 && !isSearching && (
-          <div className="p-4">
-            <h3 className="text-sm font-medium text-secondary-700 dark:text-secondary-300 mb-3">
-              检索结果 ({activeResult.results.length})
-            </h3>
-            <div className="space-y-3">
-              {activeResult.results.map((result, index) => (
-                <div key={result.id} className="p-3 bg-secondary-50 dark:bg-secondary-800 rounded-lg">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="text-lg font-bold text-secondary-400">#{index + 1}</span>
-                      <div>
-                        <p className="font-medium text-secondary-900 dark:text-secondary-100">{result.metadata.name}</p>
-                        <p className="text-xs text-secondary-500">{result.metadata.content_type} · {result.metadata.seasons}</p>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1">
-                      <div className="w-16 h-2 bg-secondary-200 dark:bg-secondary-700 rounded-full overflow-hidden">
-                        <div className="h-full bg-primary-500 rounded-full" style={{ width: `${result.score * 100}%` }} />
-                      </div>
-                      <span className="text-xs font-medium text-secondary-600 dark:text-secondary-400">
-                        {(result.score * 100).toFixed(0)}%
-                      </span>
-                    </div>
-                  </div>
-                  <p className="text-sm text-secondary-600 dark:text-secondary-400 mt-2 line-clamp-2">{result.content}</p>
-                  <div className="flex flex-wrap gap-1 mt-2">
-                    {result.metadata.keywords.map((keyword) => (
-                      <span key={keyword} className="text-xs px-2 py-0.5 bg-secondary-200 dark:bg-secondary-700 rounded">{keyword}</span>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+
       </div>
     </div>
   );
@@ -454,6 +496,127 @@ const strategyNameMap: Record<string, string> = {
   semantic_chunk: '语义分块检索',
   metadata_filtered: '元数据过滤检索',
 };
+
+function ResultDetail({ result, index }: { result: SearchResult; index: number }) {
+  const meta = result.metadata;
+  return (
+    <details className="p-2 bg-secondary-50 dark:bg-secondary-800/50 rounded mb-1 text-sm group">
+      <summary className="cursor-pointer flex items-center justify-between [&::-webkit-details-marker]:hidden">
+        <div>
+          <span className="font-medium text-secondary-800 dark:text-secondary-200">
+            {index + 1}. {meta.name}
+          </span>
+          {meta.content_type && (
+            <p className="text-xs text-secondary-400 mt-0.5">{meta.content_type}</p>
+          )}
+        </div>
+        <span className="text-xs text-secondary-500 shrink-0 ml-2">
+          {(result.score * 100).toFixed(0)}%
+          <span className="ml-1 inline-block transition-transform group-open:rotate-180">▾</span>
+        </span>
+      </summary>
+      <div className="mt-2 pt-2 border-t border-secondary-200 dark:border-secondary-700 space-y-2">
+        <div className="flex items-center gap-2">
+          <div className="flex-1 h-1.5 bg-secondary-200 dark:bg-secondary-700 rounded-full overflow-hidden">
+            <div className="h-full bg-primary-500 rounded-full" style={{ width: `${result.score * 100}%` }} />
+          </div>
+          <span className="text-xs font-medium text-secondary-600 dark:text-secondary-400 min-w-[3em] text-right">
+            {(result.score * 100).toFixed(0)}%
+          </span>
+        </div>
+        <p className="text-sm text-secondary-600 dark:text-secondary-400 whitespace-pre-wrap">{result.content}</p>
+        <div className="text-xs text-secondary-500 space-y-1 pt-1 border-t border-secondary-200 dark:border-secondary-700">
+          {meta.keywords?.length > 0 && (
+            <div className="flex items-start gap-1 flex-wrap">
+              <span className="font-medium text-secondary-600 whitespace-nowrap">关键词:</span>
+              {meta.keywords.map((k: string) => (
+                <span key={k} className="px-1.5 py-0.5 bg-secondary-200 dark:bg-secondary-700 rounded text-xs">{k}</span>
+              ))}
+            </div>
+          )}
+          {meta.seasons && <div><span className="font-medium text-secondary-600">季节:</span> {meta.seasons}</div>}
+          {meta.nearby?.length > 0 && <div><span className="font-medium text-secondary-600">附近:</span> {meta.nearby.join('、')}</div>}
+          {meta.address && <div><span className="font-medium text-secondary-600">地址:</span> {meta.address}</div>}
+        </div>
+      </div>
+    </details>
+  );
+}
+
+function RerankCompareMetrics({ result }: { result: StrategyResultData }) {
+  if (!result.rerank) return null;
+  const orig = result.rerank.original_metrics;
+  const rerank = result.rerank.reranked_metrics;
+  if (!orig || !rerank) return null;
+  const labels: { key: string; label: string; color: string }[] = [
+    { key: 'relevance_score', label: '检索相关性', color: 'green' },
+    { key: 'diversity_score', label: '多样性', color: 'blue' },
+    { key: 'precision', label: '精确率', color: 'yellow' },
+    { key: 'recall', label: '召回率', color: 'orange' },
+    { key: 'f1_score', label: 'F1分数', color: 'red' },
+    { key: 'faithfulness', label: '忠实度', color: 'teal' },
+    { key: 'answer_relevancy', label: '答案相关性', color: 'indigo' },
+  ];
+  return (
+    <>
+      <div className="grid grid-cols-2 gap-4 mb-3">
+        <div>
+          <p className="text-xs font-medium text-secondary-500 mb-2 text-center">原始</p>
+          <div className="grid grid-cols-2 gap-2">
+            {labels.map(({ key, label, color }) => {
+              const ov = orig[key];
+              if (ov == null) return null;
+              return (
+                <MetricCard
+                  key={key}
+                  label={label}
+                  value={`${(ov * 100).toFixed(1)}%`}
+                  color={color}
+                  dimmed={ov === 0}
+                />
+              );
+            })}
+          </div>
+        </div>
+        <div>
+          <p className="text-xs font-medium text-secondary-500 mb-2 text-center">重排序后</p>
+          <div className="grid grid-cols-2 gap-2">
+            {labels.map(({ key, label, color }) => {
+              const rv = rerank[key];
+              if (rv == null) return null;
+              return (
+                <MetricCard
+                  key={key}
+                  label={label}
+                  value={`${(rv * 100).toFixed(1)}%`}
+                  color={color}
+                  dimmed={rv === 0}
+                />
+              );
+            })}
+          </div>
+        </div>
+      </div>
+      <div className="flex flex-wrap gap-1 mb-2">
+        {labels.map(({ key, label }) => {
+          const ov = orig[key];
+          const rv = rerank[key];
+          if (ov == null || rv == null) return null;
+          const diff = rv - ov;
+          const absDiff = Math.abs(diff);
+          if (absDiff < 0.001) return null;
+          const arrow = diff > 0 ? '↑' : '↓';
+          const color = diff > 0 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400';
+          return (
+            <span key={key} className={`text-xs px-1.5 py-0.5 rounded bg-secondary-100 dark:bg-secondary-800 ${color}`}>
+              {label} {arrow} {(absDiff * 100).toFixed(1)}%
+            </span>
+          );
+        })}
+      </div>
+    </>
+  );
+}
 
 function MetricCard({ label, value, color = 'default', dimmed = false }: {
   label: string;

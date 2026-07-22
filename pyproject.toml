@@ -37,6 +37,7 @@ dependencies = [
     "hypothesis>=6.97.0",
     "dashscope>=1.14.0",
     "langchain-chroma>=0.1.0",
+    "elasticsearch>=8.12.0",
 ]
 
 [project.optional-dependencies]

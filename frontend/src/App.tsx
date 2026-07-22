@@ -54,9 +54,9 @@ function App() {
             {!sidebarCollapsed && (
               <div>
                 <h1 className="font-bold text-secondary-900 dark:text-secondary-100">
-                  东京景点百科
+                  SakuraPedia
                 </h1>
-                <p className="text-xs text-secondary-500">RAG 智能问答系统</p>
+                <p className="text-xs text-secondary-500">日本景点智能问答系统</p>
               </div>
             )}
           </div>

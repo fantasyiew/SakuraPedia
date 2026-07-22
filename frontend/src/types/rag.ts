@@ -118,4 +118,5 @@ export interface StreamingMessage {
   sources?: SearchResult[];
   evaluation?: RAGEvaluation;
   rerankResult?: RerankResult;
+  appliedFilters?: Record<string, string[]>;
 }
